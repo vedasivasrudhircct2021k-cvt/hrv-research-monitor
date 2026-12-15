@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#155477">
+<title>HRV Research Monitor</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:14px;background:#f1f5f9;color:#172b3e;font-family:Arial,sans-serif}
+.container{max-width:650px;margin:auto;background:#fff;padding:18px;border-radius:15px;box-shadow:0 2px 12px #00000012}
+h2{text-align:center;color:#155477;margin-top:5px}
+h3{color:#155477;margin-bottom:10px}
+label{display:block;font-weight:600;margin-top:8px}
+input,select{width:100%;padding:13px;margin:7px 0 12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px;background:white}
+button{width:100%;padding:13px;margin:5px 0;border:0;border-radius:8px;background:#176b91;color:white;font-size:15px;font-weight:bold}
+button:disabled{opacity:.5}
+.secondary{background:#475569}.danger{background:#b42318}
+video{width:100%;background:#111;border-radius:12px;margin-top:10px;max-height:340px;object-fit:cover}
+.status{background:#eaf4fa;padding:12px;border-radius:8px;text-align:center;margin:10px 0;line-height:1.4}
+.progress{height:12px;background:#e2e8f0;border-radius:10px;overflow:hidden}
+#progressBar{height:100%;width:0%;background:#16865b;transition:width .1s}
+#timer{text-align:center;font-weight:bold;font-size:20px}
+.result{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-top:12px}
+.card{background:#edf5fa;padding:12px;text-align:center;border-radius:9px;min-width:0}
+.card strong{display:block;font-size:13px;margin-bottom:7px}
+.value{font-size:21px;font-weight:bold;color:#155477;overflow-wrap:anywhere}
+.unit,.small{font-size:12px;color:#64748b;line-height:1.5}
+hr{border:0;border-top:1px solid #ddd;margin:20px 0}
+.note{font-size:12px;color:#5b6572;line-height:1.5}
+.record{padding:10px;border:1px solid #dbe3ea;border-radius:8px;margin:7px 0}
+</style>
+</head>
+<body>
+<div class="container">
+<h2>HEART RATE VARIABILITY MONITOR</h2>
+<p style="text-align:center">Mobile camera PPG pulse-variability research prototype</p>
+
+<hr>
+<h3>1. Participant details</h3>
+<label for="pid">Participant ID *</label>
+<input id="pid" placeholder="Example: P001" autocomplete="off">
+<label for="pname">Participant name (optional)</label>
+<input id="pname" placeholder="Name">
+<label for="condition">Study condition</label>
+<select id="condition">
+<option>Baseline / Rest</option>
+<option>Low Cognitive Workload</option>
+<option>Moderate Cognitive Workload</option>
+<option>High Cognitive Workload</option>
+<option>Zumba / Physical Exertion</option>
+</select>
+
+<hr>
+<h3>2. Camera measurement</h3>
+<div id="status" class="status">Camera not started. Use HTTPS and allow camera permission.</div>
+<video id="camera" autoplay muted playsinline></video>
+<canvas id="canvas" width="64" height="64" hidden></canvas>
+<button id="cameraBtn" onclick="startCamera()">START REAR CAMERA + FLASHLIGHT</button>
+<button id="recordBtn" onclick="startRecording()" disabled>START 120-SECOND RECORDING</button>
+<div class="progress"><div id="progressBar"></div></div>
+<p id="timer">00:00 / 02:00</p>
+<button class="danger" onclick="stopCamera()">STOP CAMERA</button>
+<p class="note">Place the fingertip gently over the rear camera and flash. Cover the lens fully without pressing hard. Keep the finger still. Stop if the flash becomes uncomfortable or the phone heats up. Some phones/browser combinations do not permit flashlight control.</p>
+
+<hr>
+<h3>3. Calculated parameters</h3>
+<div id="results" class="result"></div>
+<p id="quality" class="note"></p>
+<button id="saveBtn" onclick="saveParticipant()" disabled>SAVE THIS MEASUREMENT</button>
+
+<hr>
+<h3>4. Saved participant measurements</h3>
+<select id="savedList" onchange="showSaved()"><option value="">Select a saved measurement</option></select>
+<div id="savedMeta" class="small"></div>
+<div id="savedResults" class="result"></div>
+<button class="secondary" onclick="exportIndividual()">EXPORT SELECTED MEASUREMENT (CSV)</button>
+<button class="secondary" onclick="exportAll()">EXPORT ALL MEASUREMENTS (CSV)</button>
+<button class="danger" onclick="deleteSelected()">DELETE SELECTED MEASUREMENT</button>
+<p class="note">Records are stored only in this browser on this phone. Clearing browser data may erase them. Export a backup regularly. CSV exports contain calculated results, not the raw camera signal.</p>
+
+<hr>
+<p class="note"><b>Research caution:</b> This prototype estimates pulse rate variability (PRV) from camera PPG, not ECG-derived HRV. A 2-minute recording is not directly interchangeable with standard 5-minute HRV reference values. Results require validation against a suitable reference device before thesis use. No result is guaranteed to be clinically normal or accurate.</p>
+</div>
+
+<script>
+"use strict";
+const DURATION_MS = 120000;
+const STORAGE_KEY = "hrv_research_monitor_records_v2";
+const video = document.getElementById("camera");
+const canvas = document.getElementById("canvas");
+const ctx = canvas.getContext("2d", {willReadFrequently:true});
+let stream = null, recording = false, samples = [], startTime = 0;
+let rafId = null, uiTimer = null, lastVideoTime = -1, latestResult = null;
+let torchOn = false;
+
+function setStatus(message){document.getElementById("status").textContent=message;}
+function recordsGet(){
+  try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); }
+  catch(e){ return []; }
+}
+function recordsSet(rows){ localStorage.setItem(STORAGE_KEY, JSON.stringify(rows)); }
+function fmtTime(sec){
+  const s=Math.max(0,Math.floor(sec));
+  return String(Math.floor(s/60)).padStart(2,"0")+":"+String(s%60).padStart(2,"0");
+}
+async function startCamera(){
+  try{
+    if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+      throw new Error("Camera access requires a supported browser and HTTPS.");
+    }
+    if(stream) stopCamera();
+    stream=await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{
+        facingMode:{ideal:"environment"},
+        width:{ideal:1280},
+        height:{ideal:720},
+        frameRate:{ideal:60}
+      }
+    });
+    video.srcObject=stream;
+    await video.play();
+    const track=stream.getVideoTracks()[0];
+    const caps=track.getCapabilities ? track.getCapabilities() : {};
+    if(caps.torch){
+      try{
+        await track.applyConstraints({advanced:[{torch:true}]});
+        torchOn=true;
+        setStatus("Rear camera and flashlight started. Check that your finger covers the lens.");
+      }catch(e){
+        torchOn=false;
+        setStatus("Camera started, but flashlight could not be enabled automatically on this phone.");
+      }
+    }else{
+      torchOn=false;
+      setStatus("Camera started. This browser/device does not expose flashlight control; enable flash manually if possible.");
+    }
+    const settings=track.getSettings ? track.getSettings() : {};
+    document.getElementById("recordBtn").disabled=false;
+    document.getElementById("quality").textContent =
+      "Camera settings reported by device: "+(settings.frameRate || "unknown")+" FPS.";
+  }catch(e){
+    setStatus("Camera error: "+e.message);
+    alert("Could not start camera: "+e.message);
+  }
+}
+function stopCamera(){
+  if(recording) finishRecording(true);
+  if(stream){
+    stream.getTracks().forEach(t=>t.stop());
+    stream=null;
+  }
+  video.srcObject=null;
+  torchOn=false;
+  document.getElementById("recordBtn").disabled=true;
+  setStatus("Camera stopped.");
+}
+function startRecording(){
+  if(!stream){alert("Start the camera first.");return;}
+  if(!video.videoWidth){alert("Wait until the camera preview is ready.");return;}
+  const id=document.getElementById("pid").value.trim();
+  if(!id){alert("Enter a participant ID first.");return;}
+  if(recording)return;
+  samples=[];
+  latestResult=null;
+  document.getElementById("results").innerHTML="";
+  document.getElementById("quality").textContent="";
+  document.getElementById("saveBtn").disabled=true;
+  document.getElementById("progressBar").style.width="0%";
+  recording=true;
+  startTime=performance.now();
+  lastVideoTime=-1;
+  captureFrame();
+  uiTimer=setInterval(()=>{
+    const elapsed=performance.now()-startTime;
+    const sec=Math.min(120,elapsed/1000);
+    document.getElementById("timer").textContent=fmtTime(sec)+" / 02:00";
+    document.getElementById("progressBar").style.width=Math.min(100,elapsed/DURATION_MS*100)+"%";
+    setStatus("Recording: "+Math.floor(sec)+" / 120 seconds. Keep still.");
+    if(elapsed>=DURATION_MS) finishRecording(false);
+  },100);
+}
+function captureFrame(){
+  if(!recording)return;
+  if(video.readyState>=2 && video.currentTime!==lastVideoTime){
+    lastVideoTime=video.currentTime;
+    const w=video.videoWidth,h=video.videoHeight;
+    const sx=Math.floor(w*.35), sy=Math.floor(h*.35);
+    const sw=Math.max(1,Math.floor(w*.30)), sh=Math.max(1,Math.floor(h*.30));
+    ctx.drawImage(video,sx,sy,sw,sh,0,0,64,64);
+    const pix=ctx.getImageData(0,0,64,64).data;
+    let red=0,green=0,n=0;
+    for(let i=0;i<pix.length;i+=4){red+=pix[i];green+=pix[i+1];n++;}
+    samples.push({t:performance.now(),red:red/n,green:green/n});
+  }
+  rafId=requestAnimationFrame(captureFrame);
+}
+function finishRecording(manualStop){
+  if(!recording)return;
+  recording=false;
+  clearInterval(uiTimer);
+  if(rafId!==null)cancelAnimationFrame(rafId);
+  if(manualStop){
+    setStatus("Recording stopped before 120 seconds. No result calculated.");
+    return;
+  }
+  setStatus("Recording complete. Processing signal...");
+  const out=processPPG(samples);
+  if(!out.ok){
+    setStatus("Measurement not accepted.");
+    document.getElementById("quality").textContent=out.message;
+    return;
+  }
+  latestResult=out;
+  displayResults(out);
+  document.getElementById("saveBtn").disabled=false;
+  setStatus("Calculation complete. Review signal-quality information before saving.");
+}
+function movingAverage(a, radius){
+  const out=new Array(a.length);
+  let sum=0;
+  for(let i=0;i<a.length;i++){
+    const lo=Math.max(0,i-radius), hi=Math.min(a.length-1,i+radius);
+    sum=0;
+    for(let j=lo;j<=hi;j++)sum+=a[j];
+    out[i]=sum/(hi-lo+1);
+  }
+  return out;
+}
+function median(a){
+  const s=[...a].sort((x,y)=>x-y);
+  return s.length?s[Math.floor(s.length/2)]:0;
+}
+function detectPeaks(values,times,polarity){
+  const x=values.map(v=>v*polarity);
+  const dt=[];
+  for(let i=1;i<times.length;i++)dt.push((times[i]-times[i-1])/1000);
+  const fs=1/median(dt);
+  if(!Number.isFinite(fs)||fs<15)return {peaks:[],fs};
+  const base=movingAverage(x,Math.max(2,Math.round(fs*.65)));
+  const detrended=x.map((v,i)=>v-base[i]);
+  const smooth=movingAverage(detrended,Math.max(1,Math.round(fs*.025)));
+  const center=median(smooth);
+  const deviations=smooth.map(v=>Math.abs(v-center));
+  const robustNoise=median(deviations)*1.4826;
+  if(robustNoise<0.05)return {peaks:[],fs};
+  const threshold=center+Math.max(robustNoise*.8,0.05);
+  const minGap=Math.max(1,Math.floor(fs*.35));
+  const peaks=[];
+  for(let i=2;i<smooth.length-2;i++){
+    if(smooth[i]>smooth[i-1] && smooth[i]>=smooth[i+1] && smooth[i]>threshold){
+      const lo=Math.max(0,i-Math.round(fs*.22));
+      let localMin=Infinity;
+      for(let j=lo;j<i;j++)localMin=Math.min(localMin,smooth[j]);
+      const prominence=smooth[i]-localMin;
+      if(prominence<Math.max(robustNoise*.7,0.04))continue;
+      const p={index:i,time:times[i],amplitude:smooth[i]};
+      if(!peaks.length || i-peaks[peaks.length-1].index>=minGap){
+        peaks.push(p);
+      }else if(p.amplitude>peaks[peaks.length-1].amplitude){
+        peaks[peaks.length-1]=p;
+      }
+    }
+  }
+  return {peaks,fs};
+}
+function processPPG(data){
+  if(data.length<300)return {ok:false,message:"Too few camera frames were captured. Check camera permission and repeat."};
+  const times=data.map(x=>x.t);
+  const duration=(times[times.length-1]-times[0])/1000;
+  const intervalsInSeconds=[];
+  for(let i=1;i<times.length;i++)intervalsInSeconds.push((times[i]-times[i-1])/1000);
+  const actualFps=1/median(intervalsInSeconds);
+  if(duration<118)return {ok:false,message:"Recording was shorter than 118 seconds. Repeat the full 2-minute recording."};
+  if(actualFps<20)return {ok:false,message:"Camera frame rate was too low ("+actualFps.toFixed(1)+" FPS). Try another supported phone/browser."};
+  // Use red channel, with green as an alternative only if red has insufficient detected pulses.
+  const red=data.map(x=>x.red);
+  const green=data.map(x=>x.green);
+  let a=detectPeaks(red,times,1), b=detectPeaks(red,times,-1);
+  let chosen=a.peaks.length>=b.peaks.length?a:b;
+  let channel="red";
+  if(chosen.peaks.length<25){
+    a=detectPeaks(green,times,1); b=detectPeaks(green,times,-1);
+    chosen=a.peaks.length>=b.peaks.length?a:b;
+    channel="green";
+  }
+  const peaks=chosen.peaks;
+  if(peaks.length<25)return {ok:false,message:"Pulse peaks could not be detected reliably. Reposition finger and repeat."};
+  const raw=[];
+  for(let i=1;i<peaks.length;i++){
+    const ms=peaks[i].time-peaks[i-1].time;
+    if(ms>=350 && ms<=2000)raw.push(ms);
+  }
+  if(raw.length<20)return {ok:false,message:"Too few plausible pulse intervals were detected."};
+  // Flag interval outliers; do not silently alter the time series.
+  const med=median(raw);
+  let flagged=0;
+  for(let i=0;i<raw.length;i++){
+    const prev=i?raw[i-1]:raw[i], next=i<raw.length-1?raw[i+1]:raw[i];
+    if(Math.abs(raw[i]-med)>med*.20 ||
+       (i>0 && Math.abs(raw[i]-prev)>med*.20) ||
+       (i<raw.length-1 && Math.abs(raw[i]-next)>med*.20)) flagged++;
+  }
+  const flaggedPct=100*flagged/raw.length;
+  if(flaggedPct>5){
+    return {ok:false,message:"Signal-quality screen flagged "+flaggedPct.toFixed(1)+"% of intervals. The app will not report these as reliable. Repeat with a steady finger and good light contact."};
+  }
+  // Calculate metrics from the uncorrected plausible pulse intervals.
+  // This is a prototype; no validated ectopic/artefact correction is applied.
+  const n=raw.length;
+  const meanRR=raw.reduce((s,x)=>s+x,0)/n;
+  const sdnn=Math.sqrt(raw.reduce((s,x)=>s+(x-meanRR)**2,0)/(n-1));
+  const diffs=[];
+  for(let i=1;i<n;i++)diffs.push(raw[i]-raw[i-1]);
+  const rmssd=Math.sqrt(diffs.reduce((s,x)=>s+x*x,0)/diffs.length);
+  const nn50=diffs.filter(x=>Math.abs(x)>50).length;
+  const pnn50=100*nn50/diffs.length;
+  const mxdmn=Math.max(...raw)-Math.min(...raw);
+  const binWidth=50,bins={};
+  raw.forEach(x=>{const k=Math.floor(x/binWidth);bins[k]=(bins[k]||0)+1;});
+  const modeKey=Object.keys(bins).sort((x,y)=>bins[y]-bins[x]||Number(x)-Number(y))[0];
+  const moda=Number(modeKey)*binWidth+binWidth/2;
+  return {ok:true,meanRR,sdnn,rmssd,pnn50,mxdmn,moda,heartRate:60000/meanRR,
+    intervals:n,duration,actualFps,flaggedPct,channel};
+}
+function displayResults(r){
+  const items=[
+    ["Mean RR interval",r.meanRR,"ms"],
+    ["SDNN",r.sdnn,"ms"],
+    ["RMSSD",r.rmssd,"ms"],
+    ["pNN50",r.pnn50,"%"],
+    ["MxDMn",r.mxdmn,"ms"],
+    ["MODA",r.moda,"ms"],
+    ["Mean heart rate",r.heartRate,"BPM"]
+  ];
+  const box=document.getElementById("results");box.innerHTML="";
+  items.forEach(([name,value,unit])=>{
+    const card=document.createElement("div");card.className="card";
+    const strong=document.createElement("strong");strong.textContent=name;
+    const val=document.createElement("div");val.className="value";val.textContent=value.toFixed(2);
+    const u=document.createElement("span");u.className="unit";u.textContent=unit;
+    card.append(strong,val,u);box.append(card);
+  });
+  document.getElementById("quality").textContent=
+    "Quality information: "+r.intervals+" pulse intervals; "+r.actualFps.toFixed(1)+
+    " FPS; "+r.duration.toFixed(1)+" seconds; "+r.flaggedPct.toFixed(1)+
+    "% flagged by screening; signal channel: "+r.channel+".";
+}
+function saveParticipant(){
+  if(!latestResult){alert("Complete an accepted recording first.");return;}
+  const id=document.getElementById("pid").value.trim();
+  if(!id){alert("Enter participant ID.");return;}
+  const rows=recordsGet();
+  rows.push({
+    id,
+    name:document.getElementById("pname").value.trim(),
+    condition:document.getElementById("condition").value,
+    date:new Date().toISOString(),
+    result:latestResult
+  });
+  try{localStorage.setItem(STORAGE_KEY,JSON.stringify(rows));}
+  catch(e){alert("Browser storage is full. Export records and clear old records.");return;}
+  refreshList();
+  alert("Measurement saved for "+id+".");
+}
+function refreshList(){
+  const sel=document.getElementById("savedList");
+  const old=sel.value;
+  sel.innerHTML='<option value="">Select a saved measurement</option>';
+  recordsGet().forEach((r,i)=>{
+    const o=document.createElement("option");
+    o.value=String(i);
+    o.textContent=r.id+" | "+r.condition+" | "+new Date(r.date).toLocaleString();
+    sel.append(o);
+  });
+  if(old!=="" && Number(old)<sel.options.length)sel.value=old;
+}
+function showSaved(){
+  const idx=document.getElementById("savedList").value;
+  const box=document.getElementById("savedResults");
+  box.innerHTML="";
+  document.getElementById("savedMeta").textContent="";
+  if(idx==="")return;
+  const r=recordsGet()[Number(idx)];if(!r)return;
+  document.getElementById("savedMeta").textContent=
+    "Participant: "+r.id+" | "+r.name+" | "+r.condition+" | "+new Date(r.date).toLocaleString();
+  displaySavedResult(r.result,box);
+}
+function displaySavedResult(r,box){
+  const items=[["Mean RR",r.meanRR,"ms"],["SDNN",r.sdnn,"ms"],["RMSSD",r.rmssd,"ms"],
+    ["pNN50",r.pnn50,"%"],["MxDMn",r.mxdmn,"ms"],["MODA",r.moda,"ms"],["Heart rate",r.heartRate,"BPM"]];
+  items.forEach(([name,value,unit])=>{
+    const c=document.createElement("div");c.className="card";
+    const s=document.createElement("strong");s.textContent=name;
+    const v=document.createElement("div");v.className="value";v.textContent=Number(value).toFixed(2);
+    const u=document.createElement("span");u.className="unit";u.textContent=unit;
+    c.append(s,v,u);box.append(c);
+  });
+}
+function csvDownload(rows,filename){
+  const csv=rows.map(row=>row.map(v=>'"'+String(v??"").replace(/"/g,'""')+'"').join(",")).join("\r\n");
+  const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8"});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");a.href=url;a.download=filename;
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1500);
+}
+function exportIndividual(){
+  const idx=document.getElementById("savedList").value;
+  if(idx===""){alert("Select a saved measurement.");return;}
+  const r=recordsGet()[Number(idx)];
+  csvDownload([csvHeader(),csvRow(r)],r.id+"_measurement.csv");
+}
+function csvHeader(){
+  return ["Participant ID","Name","Condition","Date","Mean RR (ms)","SDNN (ms)","RMSSD (ms)","pNN50 (%)","MxDMn (ms)","MODA (ms)","Mean HR (BPM)","Pulse intervals","FPS","Flagged (%)"];
+}
+function csvRow(r){
+  const x=r.result;
+  return [r.id,r.name,r.condition,r.date,x.meanRR,x.sdnn,x.rmssd,x.pnn50,x.mxdmn,x.moda,x.heartRate,x.intervals,x.actualFps,x.flaggedPct];
+}
+function exportAll(){
+  const rows=recordsGet();
+  if(!rows.length){alert("No saved measurements.");return;}
+  csvDownload([csvHeader(),...rows.map(csvRow)],"All_participant_measurements.csv");
+}
+function deleteSelected(){
+  const idx=document.getElementById("savedList").value;
+  if(idx===""){alert("Select a measurement first.");return;}
+  if(!confirm("Delete this saved measurement?"))return;
+  const rows=recordsGet();rows.splice(Number(idx),1);recordsSet(rows);
+  document.getElementById("savedResults").innerHTML="";
+  document.getElementById("savedMeta").textContent="";
+  refreshList();
+}
+refreshList();
+</script>
+</body>
+  </html>
