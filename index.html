@@ -208,14 +208,20 @@ function finishRecording(manualStop){
   setStatus("Recording complete. Processing signal...");
   const out=processPPG(samples);
   if(!out.ok){
-    setStatus("Measurement not accepted.");
+    setStatus("Could not calculate a result.");
     document.getElementById("quality").textContent=out.message;
     return;
   }
-  latestResult=out;
+  // Always display calculated values, but only allow saving when the existing
+  // screening rule is passed. Flagged values are explicitly marked provisional.
+  latestResult=out.qualityAccepted ? out : null;
   displayResults(out);
-  document.getElementById("saveBtn").disabled=false;
-  setStatus("Calculation complete. Review signal-quality information before saving.");
+  document.getElementById("saveBtn").disabled=!out.qualityAccepted;
+  if(out.qualityAccepted){
+    setStatus("Calculation complete. Screening passed; review the quality information.");
+  }else{
+    setStatus("Values calculated for inspection only. Signal quality failed; repeat the recording. Do not save or use these values as research data.");
+  }
 }
 function movingAverage(a, radius){
   const out=new Array(a.length);
@@ -303,10 +309,9 @@ function processPPG(data){
        (i<raw.length-1 && Math.abs(raw[i]-next)>med*.20)) flagged++;
   }
   const flaggedPct=100*flagged/raw.length;
-  if(flaggedPct>5){
-    return {ok:false,message:"Signal-quality screen flagged "+flaggedPct.toFixed(1)+"% of intervals. The app will not report these as reliable. Repeat with a steady finger and good light contact."};
-  }
-  // Calculate metrics from the uncorrected plausible pulse intervals.
+  const qualityAccepted=flaggedPct<=5;
+  // Calculate metrics for display even when the quality screen fails.
+  // Failed-screen values are provisional only and must not be saved or used as research data.
   // This is a prototype; no validated ectopic/artefact correction is applied.
   const n=raw.length;
   const meanRR=raw.reduce((s,x)=>s+x,0)/n;
@@ -322,7 +327,7 @@ function processPPG(data){
   const modeKey=Object.keys(bins).sort((x,y)=>bins[y]-bins[x]||Number(x)-Number(y))[0];
   const moda=Number(modeKey)*binWidth+binWidth/2;
   return {ok:true,meanRR,sdnn,rmssd,pnn50,mxdmn,moda,heartRate:60000/meanRR,
-    intervals:n,duration,actualFps,flaggedPct,channel};
+    intervals:n,duration,actualFps,flaggedPct,channel,qualityAccepted};
 }
 function displayResults(r){
   const items=[
@@ -342,13 +347,15 @@ function displayResults(r){
     const u=document.createElement("span");u.className="unit";u.textContent=unit;
     card.append(strong,val,u);box.append(card);
   });
-  document.getElementById("quality").textContent=
-    "Quality information: "+r.intervals+" pulse intervals; "+r.actualFps.toFixed(1)+
+  const qualityText="Quality information: "+r.intervals+" pulse intervals; "+r.actualFps.toFixed(1)+
     " FPS; "+r.duration.toFixed(1)+" seconds; "+r.flaggedPct.toFixed(1)+
     "% flagged by screening; signal channel: "+r.channel+".";
+  document.getElementById("quality").textContent=r.qualityAccepted
+    ? qualityText+" Screening passed. Values are still estimates from camera PPG (PRV), not ECG HRV."
+    : "⚠ LOW SIGNAL QUALITY — "+qualityText+" Values below are provisional for troubleshooting only. They are NOT confirmed, cannot be saved, and must not be used in thesis analysis. Repeat with a steady finger and full lens/flash contact.";
 }
 function saveParticipant(){
-  if(!latestResult){alert("Complete an accepted recording first.");return;}
+  if(!latestResult){alert("This recording did not pass the signal-quality screen. Repeat it; provisional values cannot be saved.");return;}
   const id=document.getElementById("pid").value.trim();
   if(!id){alert("Enter participant ID.");return;}
   const rows=recordsGet();
@@ -425,15 +432,4 @@ function exportAll(){
   csvDownload([csvHeader(),...rows.map(csvRow)],"All_participant_measurements.csv");
 }
 function deleteSelected(){
-  const idx=document.getElementById("savedList").value;
-  if(idx===""){alert("Select a measurement first.");return;}
-  if(!confirm("Delete this saved measurement?"))return;
-  const rows=recordsGet();rows.splice(Number(idx),1);recordsSet(rows);
-  document.getElementById("savedResults").innerHTML="";
-  document.getElementById("savedMeta").textContent="";
-  refreshList();
-}
-refreshList();
-</script>
-</body>
-  </html>
+  const idx=document.getElementById("sa
